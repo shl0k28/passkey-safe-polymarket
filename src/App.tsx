@@ -33,6 +33,16 @@ type ConfigResponse = {
   builderCredentialsConfigured?: boolean
   builderSignMode?: string
   uiStaticSource?: string
+  allowPrivateKeyExport?: boolean
+  storage?: {
+    provider?: string
+    schema?: string
+  }
+  challengeStore?: {
+    mode?: string
+    redisUrlConfigured?: boolean
+    redisRequired?: boolean
+  }
 }
 
 type SafeInfo = {
@@ -60,15 +70,20 @@ export default function App() {
   const [accounts, setAccounts] = useState<Account[]>([])
 
   const [registerUsername, setRegisterUsername] = useState('')
+  const [loginUsername, setLoginUsername] = useState('')
   const [safeUsername, setSafeUsername] = useState('')
+  const [exportUsername, setExportUsername] = useState('')
 
   const [busyRegister, setBusyRegister] = useState(false)
+  const [busyLogin, setBusyLogin] = useState(false)
   const [busySafe, setBusySafe] = useState(false)
+  const [busyExport, setBusyExport] = useState(false)
 
   const [status, setStatus] = useState('Ready')
   const [statusError, setStatusError] = useState(false)
   const [result, setResult] = useState('No action output yet.')
   const [consoleLines, setConsoleLines] = useState<string[]>([])
+  const [exportedPrivateKey, setExportedPrivateKey] = useState('')
 
   const pushLog = useCallback((line: string, payload?: unknown) => {
     const ts = new Date().toISOString()
@@ -148,13 +163,22 @@ export default function App() {
 
   useEffect(() => {
     if (!accounts.length) {
+      setLoginUsername('')
       setSafeUsername('')
+      setExportUsername('')
       return
+    }
+
+    if (!accounts.some((account) => account.username === loginUsername)) {
+      setLoginUsername(accounts[0].username)
     }
     if (!accounts.some((account) => account.username === safeUsername)) {
       setSafeUsername(accounts[0].username)
     }
-  }, [accounts, safeUsername])
+    if (!accounts.some((account) => account.username === exportUsername)) {
+      setExportUsername(accounts[0].username)
+    }
+  }, [accounts, loginUsername, safeUsername, exportUsername])
 
   const assertWebAuthn = () => {
     if (!window.PublicKeyCredential || !navigator.credentials) {
@@ -200,14 +224,58 @@ export default function App() {
 
     setResult(pretty(verifyResponse))
     await refreshAll()
+    setLoginUsername(username)
+    setSafeUsername(username)
+    setExportUsername(username)
     setStatusText(`Passkey wallet created for ${username}`)
+  }
+
+  const loginPasskeyWallet = async () => {
+    assertWebAuthn()
+
+    const username = loginUsername.trim()
+    if (!username) {
+      throw new Error('Select a wallet username first')
+    }
+
+    setStatusText('Requesting login challenge...')
+    const options = await requestJson<{ challengeId: string; publicKey: Record<string, unknown> }>(
+      '/api/login/options',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username }),
+      },
+      'login/options',
+    )
+
+    pushLog('login:passkey_prompt:open')
+    const assertion = (await navigator.credentials.get({
+      publicKey: decodeRequestOptions(options.publicKey),
+    })) as PublicKeyCredential | null
+    pushLog('login:passkey_prompt:resolved', { ok: Boolean(assertion) })
+
+    if (!assertion) {
+      throw new Error('No passkey assertion returned')
+    }
+
+    const verifyResponse = await requestJson('/api/login/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        challengeId: options.challengeId,
+        assertion: serializeAssertion(assertion),
+      }),
+    }, 'login/verify')
+
+    setResult(pretty(verifyResponse))
+    await refreshAll()
+    setStatusText(`Logged in as ${username}`)
   }
 
   const createSafe = async () => {
     assertWebAuthn()
 
     if (!safeUsername) {
-      throw new Error('Create a passkey wallet first')
+      throw new Error('Create or login to a passkey wallet first')
     }
 
     setStatusText('Preparing safe authorization challenge...')
@@ -244,6 +312,47 @@ export default function App() {
     setStatusText('Safe creation finished')
   }
 
+  const exportPrivateKey = async () => {
+    assertWebAuthn()
+
+    if (!exportUsername) {
+      throw new Error('Select a wallet username first')
+    }
+
+    setStatusText('Requesting export authorization challenge...')
+    const options = await requestJson<{ challengeId: string; publicKey: Record<string, unknown> }>(
+      '/api/wallet/export/options',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username: exportUsername }),
+      },
+      'wallet/export/options',
+    )
+
+    pushLog('wallet:export:passkey_prompt:open')
+    const assertion = (await navigator.credentials.get({
+      publicKey: decodeRequestOptions(options.publicKey),
+    })) as PublicKeyCredential | null
+    pushLog('wallet:export:passkey_prompt:resolved', { ok: Boolean(assertion) })
+
+    if (!assertion) {
+      throw new Error('No passkey assertion returned')
+    }
+
+    const verifyResponse = await requestJson<{ wallet?: { privateKey?: string } }>('/api/wallet/export/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        challengeId: options.challengeId,
+        assertion: serializeAssertion(assertion),
+      }),
+    }, 'wallet/export/verify')
+
+    setResult(pretty(verifyResponse))
+    const plain = String(verifyResponse?.wallet?.privateKey || '')
+    setExportedPrivateKey(plain)
+    setStatusText('Private key exported to client view')
+  }
+
   const metrics = useMemo(() => {
     const safeCount = accounts.filter((account) => account.safe?.safeAddress).length
     return {
@@ -258,8 +367,8 @@ export default function App() {
         <Box borderWidth="1px" borderColor="#c9b99f" borderRadius="xl" bg="#fffaf1" p={5}>
           <Heading size="lg">Passkey to KMS Wallet to Polymarket Safe</Heading>
           <Text mt={2} color="#4d5f59">
-            Minimal flow: passkey authorization in browser, private key custody in AWS KMS, and
-            server-side local deploy using `RelayClient.deploy()`.
+            Production-oriented demo: RDS-backed passkey/wallet state, Redis-backed short-lived challenges,
+            and server-side local deploy using `RelayClient.deploy()`.
           </Text>
           <HStack spacing={2} mt={3} flexWrap="wrap">
             <Badge colorScheme="green">mode={config?.safeCreateMode || '--'}</Badge>
@@ -267,10 +376,12 @@ export default function App() {
             <Badge colorScheme="purple">chain={config?.chainId ?? '--'}</Badge>
             <Badge colorScheme="orange">kms={String(config?.kmsConfigured ?? '--')}</Badge>
             <Badge colorScheme="gray">builder-local={String(config?.builderCredentialsConfigured ?? '--')}</Badge>
+            <Badge colorScheme="teal">store={config?.storage?.provider || '--'}</Badge>
+            <Badge colorScheme="pink">challenge-store={config?.challengeStore?.mode || '--'}</Badge>
           </HStack>
         </Box>
 
-        <Grid templateColumns={{ base: '1fr', xl: '1fr 1fr' }} gap={4}>
+        <Grid templateColumns={{ base: '1fr', xl: '1fr 1fr 1fr' }} gap={4}>
           <GridItem borderWidth="1px" borderRadius="xl" bg="white" p={4}>
             <Text fontSize="xs" color="#5e6f6a" textTransform="uppercase">Step 1</Text>
             <Heading size="md" mt={1}>Create Passkey Wallet</Heading>
@@ -303,6 +414,38 @@ export default function App() {
 
           <GridItem borderWidth="1px" borderRadius="xl" bg="white" p={4}>
             <Text fontSize="xs" color="#5e6f6a" textTransform="uppercase">Step 2</Text>
+            <Heading size="md" mt={1}>Login Existing Wallet</Heading>
+            <FormControl mt={3}>
+              <FormLabel>Wallet Username</FormLabel>
+              <Select value={loginUsername} onChange={(e) => setLoginUsername(e.target.value)}>
+                {accounts.map((account) => (
+                  <option key={account.username} value={account.username}>
+                    {account.username} ({account.address.slice(0, 10)}...)
+                  </option>
+                ))}
+              </Select>
+            </FormControl>
+            <Button
+              mt={3}
+              colorScheme="teal"
+              isLoading={busyLogin}
+              onClick={async () => {
+                try {
+                  setBusyLogin(true)
+                  await loginPasskeyWallet()
+                } catch (error) {
+                  setStatusText(error instanceof Error ? error.message : 'Login failed', true)
+                } finally {
+                  setBusyLogin(false)
+                }
+              }}
+            >
+              Login With Passkey
+            </Button>
+          </GridItem>
+
+          <GridItem borderWidth="1px" borderRadius="xl" bg="white" p={4}>
+            <Text fontSize="xs" color="#5e6f6a" textTransform="uppercase">Step 3</Text>
             <Heading size="md" mt={1}>Deploy 1-of-1 Safe</Heading>
             <FormControl mt={3}>
               <FormLabel>Wallet Username</FormLabel>
@@ -337,7 +480,50 @@ export default function App() {
           </GridItem>
         </Grid>
 
-        <Grid templateColumns={{ base: '1fr', lg: '1fr 1fr' }} gap={4}>
+        <Grid templateColumns={{ base: '1fr', xl: '1fr 1fr' }} gap={4}>
+          <GridItem borderWidth="1px" borderRadius="xl" bg="white" p={4}>
+            <Heading size="sm">Key Export</Heading>
+            <Text mt={2} fontSize="sm" color="#8b1d1d">
+              Demo-only dangerous action. Keep disabled in production.
+            </Text>
+            <FormControl mt={3}>
+              <FormLabel>Wallet Username</FormLabel>
+              <Select value={exportUsername} onChange={(e) => setExportUsername(e.target.value)}>
+                {accounts.map((account) => (
+                  <option key={account.username} value={account.username}>
+                    {account.username} ({account.address.slice(0, 10)}...)
+                  </option>
+                ))}
+              </Select>
+            </FormControl>
+            <Button
+              mt={3}
+              colorScheme="red"
+              isDisabled={!config?.allowPrivateKeyExport}
+              isLoading={busyExport}
+              onClick={async () => {
+                try {
+                  setBusyExport(true)
+                  await exportPrivateKey()
+                } catch (error) {
+                  setStatusText(error instanceof Error ? error.message : 'Export failed', true)
+                } finally {
+                  setBusyExport(false)
+                }
+              }}
+            >
+              Export Private Key
+            </Button>
+            <Textarea
+              mt={3}
+              minH="96px"
+              fontFamily="mono"
+              fontSize="xs"
+              readOnly
+              value={exportedPrivateKey || 'No exported private key in client state.'}
+            />
+          </GridItem>
+
           <GridItem borderWidth="1px" borderRadius="xl" bg="white" p={4}>
             <Heading size="sm">Metrics</Heading>
             <HStack mt={2} spacing={3} flexWrap="wrap">
@@ -354,24 +540,30 @@ export default function App() {
               relayer={config?.relayerUrl || '--'}
             </Text>
             <Text fontSize="sm" color="#5e6f6a">
+              storeSchema={config?.storage?.schema || '--'}
+            </Text>
+            <Text fontSize="sm" color="#5e6f6a">
               uiSource={config?.uiStaticSource || '--'}
             </Text>
           </GridItem>
+        </Grid>
 
+        <Grid templateColumns={{ base: '1fr', lg: '1fr 1fr' }} gap={4}>
           <GridItem borderWidth="1px" borderRadius="xl" bg="white" p={4}>
             <Heading size="sm">Result</Heading>
             <Textarea mt={2} minH="180px" fontFamily="mono" fontSize="xs" readOnly value={result} />
           </GridItem>
-        </Grid>
 
-        <Grid templateColumns={{ base: '1fr', xl: '1fr 1fr' }} gap={4}>
           <GridItem borderWidth="1px" borderRadius="xl" bg="white" p={4}>
             <Heading size="sm">Accounts</Heading>
-            <Textarea mt={2} minH="280px" fontFamily="mono" fontSize="xs" readOnly value={pretty(accounts)} />
+            <Textarea mt={2} minH="180px" fontFamily="mono" fontSize="xs" readOnly value={pretty(accounts)} />
           </GridItem>
+        </Grid>
+
+        <Grid templateColumns={{ base: '1fr' }} gap={4}>
           <GridItem borderWidth="1px" borderRadius="xl" bg="white" p={4}>
             <Heading size="sm">Client Logs</Heading>
-            <Textarea mt={2} minH="280px" fontFamily="mono" fontSize="xs" readOnly value={consoleLines.join('\n')} />
+            <Textarea mt={2} minH="220px" fontFamily="mono" fontSize="xs" readOnly value={consoleLines.join('\n')} />
           </GridItem>
         </Grid>
       </VStack>

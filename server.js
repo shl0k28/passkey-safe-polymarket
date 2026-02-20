@@ -5,57 +5,26 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { URL } = require('url');
+const { loadEnvFiles } = require('./envLoader');
 
-const MONOREPO_ROOT = path.resolve(__dirname, '..');
+const {
+  PostgresStore,
+  resolveDatabaseUrlFromEnv,
+  redactConnectionString,
+  readBoolean,
+  readNumber,
+} = require('./postgresStore');
+const { ChallengeStore } = require('./challengeStore');
 
-function parseEnvLine(rawLine) {
-  const line = String(rawLine || '').trim();
-  if (!line || line.startsWith('#')) return null;
-
-  const equalsIdx = line.indexOf('=');
-  if (equalsIdx <= 0) return null;
-
-  const key = line.slice(0, equalsIdx).trim();
-  if (!key) return null;
-
-  let value = line.slice(equalsIdx + 1).trim();
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    value = value.slice(1, -1);
-  }
-
-  return { key, value };
-}
-
-function loadEnvFallbackFromFiles(filePaths) {
-  const loaded = [];
-
-  for (const filePath of filePaths) {
-    if (!fs.existsSync(filePath)) continue;
-
-    const raw = fs.readFileSync(filePath, 'utf8');
-    for (const rawLine of raw.split(/\r?\n/)) {
-      const entry = parseEnvLine(rawLine);
-      if (!entry) continue;
-      if (process.env[entry.key] == null || process.env[entry.key] === '') {
-        process.env[entry.key] = entry.value;
-      }
-    }
-    loaded.push(filePath);
-  }
-
-  return loaded;
-}
-
-const LOADED_ENV_FILES = loadEnvFallbackFromFiles([
-  path.join(MONOREPO_ROOT, 'api', '.env'),
-  path.join(MONOREPO_ROOT, 'executor', '.env'),
-  path.join(MONOREPO_ROOT, 'term', '.env'),
+const NODE_ENV = String(process.env.NODE_ENV || 'development').trim();
+const PROJECT_ROOT = __dirname;
+const LOADED_ENV_FILES = loadEnvFiles([
+  path.join(PROJECT_ROOT, '.env'),
+  path.join(PROJECT_ROOT, `.env.${NODE_ENV}`),
+  path.join(PROJECT_ROOT, '.env.local'),
 ]);
 
-const PORT = Number(process.env.PORT || 8787);
+const PORT = Number(process.env.PASSKEY_PORT || process.env.TEST_PASSKEYS_PORT || 8787);
 const RP_ID = process.env.RP_ID || 'localhost';
 const ORIGIN = process.env.ORIGIN || `http://localhost:${PORT}`;
 const WEBAUTHN_ALLOWED_ORIGINS_RAW = String(process.env.WEBAUTHN_ALLOWED_ORIGINS || '').trim();
@@ -63,7 +32,10 @@ const WEBAUTHN_ALLOW_LOCALHOST_DEV_ORIGINS =
   String(process.env.WEBAUTHN_ALLOW_LOCALHOST_DEV_ORIGINS || 'true').trim().toLowerCase() !==
   'false';
 
-const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const CHALLENGE_TTL_MS = Math.floor(readNumber(process.env.CHALLENGE_TTL_MS, 5 * 60 * 1000, 30_000, 30 * 60 * 1000));
+const SAFE_CREATE_LOCK_TTL_MS = Math.floor(
+  readNumber(process.env.SAFE_CREATE_LOCK_TTL_MS, 90_000, 10_000, 300_000)
+);
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DIST_DIR = path.join(__dirname, 'dist');
@@ -115,10 +87,39 @@ const EXECUTION_SIGNER_KMS_CONTEXT_APP = String(
 ).trim();
 
 const SAFE_CREATE_MODE_EXPLICIT = String(process.env.SAFE_CREATE_MODE || '').trim().toLowerCase();
+const ALLOW_PRIVATE_KEY_EXPORT = readBoolean(process.env.ALLOW_PRIVATE_KEY_EXPORT, true);
 
-const usersByUsername = new Map();
-const pendingChallenges = new Map();
+const DATABASE_URL = resolveDatabaseUrlFromEnv(process.env);
+const POSTGRES_SCHEMA = String(process.env.POSTGRES_SCHEMA || 'passkeys').trim() || 'passkeys';
+const POSTGRES_SSL = readBoolean(process.env.POSTGRES_SSL, true);
+const POSTGRES_SSL_REJECT_UNAUTHORIZED = readBoolean(
+  process.env.POSTGRES_SSL_REJECT_UNAUTHORIZED,
+  false
+);
+const POSTGRES_MAX_POOL_SIZE = Math.floor(readNumber(process.env.POSTGRES_MAX_POOL_SIZE, 8, 1, 50));
+const POSTGRES_CONNECTION_TIMEOUT_MS = Math.floor(
+  readNumber(process.env.POSTGRES_CONNECTION_TIMEOUT_MS, 10_000, 1_000, 120_000)
+);
+const POSTGRES_IDLE_TIMEOUT_MS = Math.floor(
+  readNumber(process.env.POSTGRES_IDLE_TIMEOUT_MS, 30_000, 1_000, 300_000)
+);
+const POSTGRES_STATEMENT_TIMEOUT_MS = Math.floor(
+  readNumber(process.env.POSTGRES_STATEMENT_TIMEOUT_MS, 30_000, 1_000, 300_000)
+);
 
+const REDIS_URL = String(
+  process.env.REDIS_URL ||
+    process.env.ELASTICACHE_REDIS_URL ||
+    process.env.ELASTICACHE_URL ||
+    process.env.UPSTASH_REDIS_URL ||
+    ''
+).trim();
+
+const REDIS_KEY_PREFIX = String(process.env.REDIS_KEY_PREFIX || 'polyhedge:passkeys').trim();
+const REDIS_REQUIRED = readBoolean(process.env.REDIS_REQUIRED, false);
+
+let store = null;
+let challengeStore = null;
 let cachedKmsDeps = null;
 let cachedKmsClient = null;
 let cachedSafeDeps = null;
@@ -359,25 +360,6 @@ async function withTimeout(promise, timeoutMs, label) {
   }
 }
 
-function cleanupExpiredChallenges() {
-  const now = Date.now();
-  for (const [challengeId, challenge] of pendingChallenges.entries()) {
-    if (challenge.expiresAt <= now) {
-      pendingChallenges.delete(challengeId);
-    }
-  }
-}
-
-function newChallengeRecord(type, data) {
-  const challengeId = toBase64Url(crypto.randomBytes(16));
-  pendingChallenges.set(challengeId, {
-    type,
-    ...data,
-    expiresAt: Date.now() + CHALLENGE_TTL_MS,
-  });
-  return challengeId;
-}
-
 function parseClientData(clientDataB64u) {
   const bytes = fromBase64Url(clientDataB64u);
   const text = bytes.toString('utf8');
@@ -482,6 +464,26 @@ function getSafeCreateIntent(user) {
     ownershipModel: '1-of-1',
     chainId: POLY_CHAIN_ID,
     mode: safeCreateMode(),
+    nonce: toBase64Url(crypto.randomBytes(12)),
+    issuedAt: new Date().toISOString(),
+  };
+}
+
+function getLoginIntent(user) {
+  return {
+    action: 'LOGIN_PASSKEY',
+    username: user.username,
+    walletAddress: user.address,
+    nonce: toBase64Url(crypto.randomBytes(12)),
+    issuedAt: new Date().toISOString(),
+  };
+}
+
+function getExportKeyIntent(user) {
+  return {
+    action: 'EXPORT_PRIVATE_KEY',
+    username: user.username,
+    walletAddress: user.address,
     nonce: toBase64Url(crypto.randomBytes(12)),
     issuedAt: new Date().toISOString(),
   };
@@ -602,7 +604,7 @@ function loadSafeDeps() {
     };
   } catch {
     throw new Error(
-      'Missing Safe deployment dependencies. Run npm install in test-passkeys (including ethers).' 
+      'Missing Safe deployment dependencies. Run npm install in test-passkeys (including ethers).'
     );
   }
 
@@ -631,6 +633,7 @@ function getUserSafeView(user) {
     credentialId: user.credentialId,
     signCount: user.signCount,
     createdAt: user.createdAt,
+    updatedAt: user.updatedAt || null,
     kms: {
       provider: user.kms?.provider || null,
       keyId: maskKeyIdForDisplay(user.kms?.keyId || ''),
@@ -641,9 +644,31 @@ function getUserSafeView(user) {
   };
 }
 
+async function saveUser(user) {
+  const saved = await store.saveUser(user);
+  return saved;
+}
+
+async function recordAudit(action, status, username, details) {
+  try {
+    await store.recordAudit({ action, status, username, details });
+  } catch (error) {
+    console.error('[audit] write failed:', error?.message || error);
+  }
+}
+
+async function getUserByUsername(username) {
+  if (!username) return null;
+  return store.getUserByUsername(username);
+}
+
+async function listUsers() {
+  return store.listUsers();
+}
+
 async function createKmsWalletForUser(user) {
   if (user.kms && user.address) {
-    return;
+    return user;
   }
 
   const privateKeyHex = generatePrivateKeyHex();
@@ -654,6 +679,8 @@ async function createKmsWalletForUser(user) {
 
   user.kms = keyMaterial;
   user.address = wallet.address;
+
+  return user;
 }
 
 async function createSafeSimulated(user) {
@@ -688,10 +715,6 @@ async function deploySafeLive(user) {
 
   const deps = loadSafeDeps();
   const { ethers, RelayClient, RelayerTxType, BuilderConfig, deriveSafe, getContractConfig } = deps;
-
-  if (!isKmsConfigured()) {
-    throw new Error('KMS configuration missing. Cannot deploy live safe.');
-  }
 
   const privateKeyHex = await decryptExecutionSignerPrivateKeyFromKms(user, user.kms);
   const provider = new ethers.providers.JsonRpcProvider(POLY_RPC_URL);
@@ -782,10 +805,13 @@ async function createOrGetSafeForUser(user) {
   }
 
   if (safeCreateMode() === 'simulate') {
-    return createSafeSimulated(user);
+    await createSafeSimulated(user);
+  } else {
+    await deploySafeLive(user);
   }
 
-  return deploySafeLive(user);
+  const saved = await saveUser(user);
+  return saved.safe;
 }
 
 async function handleRegisterOptions(req, res) {
@@ -796,14 +822,20 @@ async function handleRegisterOptions(req, res) {
     sendError(res, 400, 'Username must match [a-zA-Z0-9_.-] and be 3-32 chars');
     return;
   }
-  if (usersByUsername.has(username)) {
-    sendError(res, 409, 'Username already has a registered passkey wallet');
+
+  const existing = await getUserByUsername(username);
+  if (existing) {
+    sendError(res, 409, 'Username already has a registered passkey wallet. Use login flow.');
     return;
   }
 
   const challenge = toBase64Url(crypto.randomBytes(32));
   const userId = toBase64Url(crypto.randomBytes(16));
-  const challengeId = newChallengeRecord('register', { username, challenge, userId });
+  const challengeId = await challengeStore.create(
+    'register',
+    { username, challenge, userId },
+    CHALLENGE_TTL_MS
+  );
 
   sendJson(res, 200, {
     ok: true,
@@ -833,7 +865,7 @@ async function handleRegisterOptions(req, res) {
 async function handleRegisterVerify(req, res) {
   const body = await readJsonBody(req);
   const challengeId = String(body.challengeId || '');
-  const challenge = pendingChallenges.get(challengeId);
+  const challenge = await challengeStore.get(challengeId);
 
   if (!challenge || challenge.type !== 'register') {
     sendError(res, 400, 'Unknown or expired register challenge');
@@ -868,10 +900,16 @@ async function handleRegisterVerify(req, res) {
       );
     }
 
+    const existing = await getUserByUsername(challenge.username);
+    if (existing) {
+      throw new Error('Username already has a registered passkey wallet');
+    }
+
     const spki = fromBase64Url(response.publicKey);
     const passkeyIdentityAddress = walletAddressFromSpki(spki);
 
     const user = {
+      id: crypto.randomUUID(),
       username: challenge.username,
       userId: challenge.userId,
       credentialId: String(credential.rawId || credential.id || ''),
@@ -891,15 +929,94 @@ async function handleRegisterVerify(req, res) {
 
     await createKmsWalletForUser(user);
 
-    usersByUsername.set(user.username, user);
-    pendingChallenges.delete(challengeId);
+    const saved = await saveUser(user);
+    await challengeStore.delete(challengeId);
+
+    await recordAudit('REGISTER_PASSKEY', 'success', user.username, {
+      walletAddress: saved.address,
+      credentialId: saved.credentialId,
+    });
 
     sendJson(res, 200, {
       ok: true,
-      account: getUserSafeView(user),
+      account: getUserSafeView(saved),
     });
   } catch (error) {
-    pendingChallenges.delete(challengeId);
+    await challengeStore.delete(challengeId);
+    await recordAudit('REGISTER_PASSKEY', 'error', challenge?.username || null, {
+      message: error?.message || String(error),
+    });
+    sendError(res, 400, error.message, formatError(error));
+  }
+}
+
+async function handleLoginOptions(req, res) {
+  const body = await readJsonBody(req);
+  const username = String(body.username || '').trim();
+
+  const user = await getUserByUsername(username);
+  if (!user) {
+    sendError(res, 404, 'No passkey wallet found for username');
+    return;
+  }
+
+  const loginIntent = getLoginIntent(user);
+  const challenge = hashChallengePayload(loginIntent);
+  const challengeId = await challengeStore.create(
+    'login',
+    { username, challenge, loginIntent },
+    CHALLENGE_TTL_MS
+  );
+
+  sendJson(res, 200, {
+    ok: true,
+    challengeId,
+    loginIntent,
+    publicKey: buildAssertionPublicKeyOptions(user, challenge),
+  });
+}
+
+async function handleLoginVerify(req, res) {
+  const body = await readJsonBody(req);
+  const challengeId = String(body.challengeId || '');
+  const challenge = await challengeStore.get(challengeId);
+
+  if (!challenge || challenge.type !== 'login') {
+    sendError(res, 400, 'Unknown or expired login challenge');
+    return;
+  }
+
+  const user = await getUserByUsername(challenge.username);
+  if (!user) {
+    await challengeStore.delete(challengeId);
+    sendError(res, 404, 'User no longer exists');
+    return;
+  }
+
+  try {
+    const assertionProof = verifyWebAuthnAssertion(user, challenge.challenge, body.assertion || {});
+    const saved = await saveUser(user);
+
+    await challengeStore.delete(challengeId);
+    await recordAudit('LOGIN_PASSKEY', 'success', user.username, {
+      signCount: saved.signCount,
+    });
+
+    sendJson(res, 200, {
+      ok: true,
+      account: getUserSafeView(saved),
+      authorization: {
+        action: 'LOGIN_PASSKEY',
+        username: user.username,
+        verifiedAt: new Date().toISOString(),
+        webauthn: assertionProof,
+      },
+    });
+  } catch (error) {
+    await challengeStore.delete(challengeId);
+    await recordAudit('LOGIN_PASSKEY', 'error', user.username, {
+      message: error?.message || String(error),
+    });
     sendError(res, 400, error.message, formatError(error));
   }
 }
@@ -907,7 +1024,7 @@ async function handleRegisterVerify(req, res) {
 async function handleSafeCreateOptions(req, res) {
   const body = await readJsonBody(req);
   const username = String(body.username || '').trim();
-  const user = usersByUsername.get(username);
+  const user = await getUserByUsername(username);
 
   if (!user) {
     sendError(res, 404, 'No passkey wallet found for username');
@@ -916,11 +1033,11 @@ async function handleSafeCreateOptions(req, res) {
 
   const safeIntent = getSafeCreateIntent(user);
   const challenge = hashChallengePayload(safeIntent);
-  const challengeId = newChallengeRecord('safe-create', {
-    username,
-    challenge,
-    safeIntent,
-  });
+  const challengeId = await challengeStore.create(
+    'safe-create',
+    { username, challenge, safeIntent },
+    CHALLENGE_TTL_MS
+  );
 
   sendJson(res, 200, {
     ok: true,
@@ -933,16 +1050,16 @@ async function handleSafeCreateOptions(req, res) {
 async function handleSafeCreateVerify(req, res) {
   const body = await readJsonBody(req);
   const challengeId = String(body.challengeId || '');
-  const challenge = pendingChallenges.get(challengeId);
+  const challenge = await challengeStore.get(challengeId);
 
   if (!challenge || challenge.type !== 'safe-create') {
     sendError(res, 400, 'Unknown or expired safe create challenge');
     return;
   }
 
-  const user = usersByUsername.get(challenge.username);
+  const user = await getUserByUsername(challenge.username);
   if (!user) {
-    pendingChallenges.delete(challengeId);
+    await challengeStore.delete(challengeId);
     sendError(res, 404, 'User no longer exists');
     return;
   }
@@ -952,9 +1069,17 @@ async function handleSafeCreateVerify(req, res) {
 
     const assertionProof = verifyWebAuthnAssertion(user, challenge.challenge, body.assertion || {});
 
-    pendingChallenges.delete(challengeId);
+    const safe = await challengeStore.withLock(
+      `safe-create:${user.username}`,
+      SAFE_CREATE_LOCK_TTL_MS,
+      async () => createOrGetSafeForUser(user)
+    );
 
-    const safe = await createOrGetSafeForUser(user);
+    await challengeStore.delete(challengeId);
+    await recordAudit('CREATE_SAFE', 'success', user.username, {
+      safeAddress: safe?.safeAddress || null,
+      mode: safe?.mode || null,
+    });
 
     sendJson(res, 200, {
       ok: true,
@@ -967,19 +1092,115 @@ async function handleSafeCreateVerify(req, res) {
       },
     });
   } catch (error) {
-    pendingChallenges.delete(challengeId);
+    await challengeStore.delete(challengeId);
     const details = formatError(error);
+    await recordAudit('CREATE_SAFE', 'error', user.username, {
+      message: error?.message || String(error),
+    });
     debugLog('safe:create:verify:error', details);
     sendError(res, 400, error.message || 'Safe create failed', details);
   }
 }
 
-function handleAccounts(res) {
-  const accounts = Array.from(usersByUsername.values()).map(getUserSafeView);
+async function handleWalletExportOptions(req, res) {
+  if (!ALLOW_PRIVATE_KEY_EXPORT) {
+    sendError(res, 403, 'Private key export is disabled by server policy');
+    return;
+  }
+
+  const body = await readJsonBody(req);
+  const username = String(body.username || '').trim();
+  const user = await getUserByUsername(username);
+
+  if (!user) {
+    sendError(res, 404, 'No passkey wallet found for username');
+    return;
+  }
+
+  const exportIntent = getExportKeyIntent(user);
+  const challenge = hashChallengePayload(exportIntent);
+  const challengeId = await challengeStore.create(
+    'wallet-export',
+    { username, challenge, exportIntent },
+    CHALLENGE_TTL_MS
+  );
+
+  sendJson(res, 200, {
+    ok: true,
+    challengeId,
+    exportIntent,
+    publicKey: buildAssertionPublicKeyOptions(user, challenge),
+  });
+}
+
+async function handleWalletExportVerify(req, res) {
+  if (!ALLOW_PRIVATE_KEY_EXPORT) {
+    sendError(res, 403, 'Private key export is disabled by server policy');
+    return;
+  }
+
+  const body = await readJsonBody(req);
+  const challengeId = String(body.challengeId || '');
+  const challenge = await challengeStore.get(challengeId);
+
+  if (!challenge || challenge.type !== 'wallet-export') {
+    sendError(res, 400, 'Unknown or expired wallet export challenge');
+    return;
+  }
+
+  const user = await getUserByUsername(challenge.username);
+  if (!user) {
+    await challengeStore.delete(challengeId);
+    sendError(res, 404, 'User no longer exists');
+    return;
+  }
+
+  try {
+    const assertionProof = verifyWebAuthnAssertion(user, challenge.challenge, body.assertion || {});
+    const saved = await saveUser(user);
+
+    const privateKey = await decryptExecutionSignerPrivateKeyFromKms(saved, saved.kms);
+
+    await challengeStore.delete(challengeId);
+    await recordAudit('EXPORT_PRIVATE_KEY', 'success', user.username, {
+      walletAddress: saved.address,
+    });
+
+    sendJson(res, 200, {
+      ok: true,
+      wallet: {
+        username: user.username,
+        address: saved.address,
+        privateKey,
+        exportedAt: new Date().toISOString(),
+      },
+      authorization: {
+        action: 'EXPORT_PRIVATE_KEY',
+        username: user.username,
+        verifiedAt: new Date().toISOString(),
+        webauthn: assertionProof,
+      },
+      warning:
+        'Sensitive operation: private key is exposed in plaintext for this demo environment. Disable ALLOW_PRIVATE_KEY_EXPORT in production.',
+    });
+  } catch (error) {
+    await challengeStore.delete(challengeId);
+    await recordAudit('EXPORT_PRIVATE_KEY', 'error', user.username, {
+      message: error?.message || String(error),
+    });
+    sendError(res, 400, error.message, formatError(error));
+  }
+}
+
+async function handleAccounts(res) {
+  const users = await listUsers();
+  const accounts = users.map(getUserSafeView);
   sendJson(res, 200, { ok: true, accounts });
 }
 
-function handleConfig(res) {
+async function handleConfig(res) {
+  const users = await listUsers();
+
   sendJson(res, 200, {
     ok: true,
     safeCreateMode: safeCreateMode(),
@@ -996,6 +1217,39 @@ function handleConfig(res) {
     webauthnAllowedOrigins: WEBAUTHN_ALLOWED_ORIGINS,
     uiStaticSource: STATIC_DIR === DIST_DIR ? 'dist' : 'public',
     loadedEnvFiles: LOADED_ENV_FILES,
+    accountCount: users.length,
+    storage: {
+      provider: 'postgres',
+      schema: POSTGRES_SCHEMA,
+      connection: redactConnectionString(DATABASE_URL || ''),
+    },
+    challengeStore: {
+      mode: challengeStore?.mode || 'memory',
+      redisUrlConfigured: Boolean(REDIS_URL),
+      redisRequired: REDIS_REQUIRED,
+      ttlMs: CHALLENGE_TTL_MS,
+    },
+    allowPrivateKeyExport: ALLOW_PRIVATE_KEY_EXPORT,
+  });
+}
+
+async function handleHealth(res) {
+  let dbOk = false;
+  try {
+    await store.ping();
+    dbOk = true;
+  } catch {
+    dbOk = false;
+  }
+
+  sendJson(res, dbOk ? 200 : 503, {
+    ok: dbOk,
+    checks: {
+      postgres: dbOk,
+      redis: challengeStore?.mode === 'redis',
+      kmsConfigured: isKmsConfigured(),
+      builderCredentialsConfigured: isBuilderCredsConfigured(),
+    },
   });
 }
 
@@ -1053,69 +1307,148 @@ function serveStaticFile(pathname, res) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  cleanupExpiredChallenges();
+function createServer() {
+  return http.createServer(async (req, res) => {
+    const requestUrl = new URL(req.url, ORIGIN);
+    const { pathname } = requestUrl;
 
-  const requestUrl = new URL(req.url, ORIGIN);
-  const { pathname } = requestUrl;
-
-  try {
-    if (req.method === 'GET' && pathname === '/api/config') {
-      handleConfig(res);
-      return;
-    }
-    if (req.method === 'GET' && pathname === '/api/accounts') {
-      handleAccounts(res);
-      return;
-    }
-    if (req.method === 'POST' && pathname === '/api/register/options') {
-      await handleRegisterOptions(req, res);
-      return;
-    }
-    if (req.method === 'POST' && pathname === '/api/register/verify') {
-      await handleRegisterVerify(req, res);
-      return;
-    }
-    if (req.method === 'POST' && pathname === '/api/safe/create/options') {
-      await handleSafeCreateOptions(req, res);
-      return;
-    }
-    if (req.method === 'POST' && pathname === '/api/safe/create/verify') {
-      await handleSafeCreateVerify(req, res);
-      return;
+    if (challengeStore?.mode !== 'redis') {
+      challengeStore.cleanupExpiredMemoryChallenges();
     }
 
-    if (req.method === 'GET') {
-      serveStaticFile(pathname, res);
-      return;
-    }
+    try {
+      if (req.method === 'GET' && pathname === '/api/config') {
+        await handleConfig(res);
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/api/health') {
+        await handleHealth(res);
+        return;
+      }
+      if (req.method === 'GET' && pathname === '/api/accounts') {
+        await handleAccounts(res);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/register/options') {
+        await handleRegisterOptions(req, res);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/register/verify') {
+        await handleRegisterVerify(req, res);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/login/options') {
+        await handleLoginOptions(req, res);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/login/verify') {
+        await handleLoginVerify(req, res);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/safe/create/options') {
+        await handleSafeCreateOptions(req, res);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/safe/create/verify') {
+        await handleSafeCreateVerify(req, res);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/wallet/export/options') {
+        await handleWalletExportOptions(req, res);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/wallet/export/verify') {
+        await handleWalletExportVerify(req, res);
+        return;
+      }
 
-    sendError(res, 405, 'Method not allowed');
-  } catch (error) {
-    sendError(res, 500, error?.message || 'Internal server error', formatError(error));
+      if (req.method === 'GET') {
+        serveStaticFile(pathname, res);
+        return;
+      }
+
+      sendError(res, 405, 'Method not allowed');
+    } catch (error) {
+      sendError(res, 500, error?.message || 'Internal server error', formatError(error));
+    }
+  });
+}
+
+async function start() {
+  if (!DATABASE_URL) {
+    throw new Error(
+      'Postgres connection is required. Set POSTGRES_URL or DATABASE_URL (RDS) before starting test-passkeys.'
+    );
   }
-});
 
-server.listen(PORT, () => {
-  console.log(`[test-passkeys] Running at ${ORIGIN}`);
-  console.log(`[test-passkeys] RP_ID=${RP_ID}`);
-  console.log(`[test-passkeys] SAFE_CREATE_MODE=${safeCreateMode()}`);
-  console.log(`[test-passkeys] SAFE_OWNERSHIP_MODEL=1-of-1 (KMS wallet owner)`);
-  console.log(`[test-passkeys] BUILDER_SIGN_MODE=local`);
-  console.log(`[test-passkeys] BUILDER_CREDS_CONFIGURED=${isBuilderCredsConfigured()}`);
-  console.log(`[test-passkeys] POLY_RELAYER_URL=${POLY_RELAYER_URL}`);
-  console.log(`[test-passkeys] POLY_RPC_SOURCE=${POLY_RPC_SOURCE}`);
-  console.log(`[test-passkeys] POLY_RPC_URL=${maskRpcUrlForDisplay(POLY_RPC_URL)}`);
-  console.log(`[test-passkeys] EXECUTION_SIGNER_KMS_REGION=${EXECUTION_SIGNER_KMS_REGION || '<unset>'}`);
-  console.log(
-    `[test-passkeys] EXECUTION_SIGNER_KMS_KEY_ID=${maskKeyIdForDisplay(
-      EXECUTION_SIGNER_KMS_KEY_ID
-    ) || '<unset>'}`
-  );
-  console.log(`[test-passkeys] EXECUTION_SIGNER_KMS_CONFIGURED=${isKmsConfigured()}`);
-  console.log(`[test-passkeys] WEBAUTHN_ALLOWED_ORIGINS=${WEBAUTHN_ALLOWED_ORIGINS.join(', ')}`);
-  console.log(`[test-passkeys] UI_STATIC_SOURCE=${STATIC_DIR === DIST_DIR ? 'dist' : 'public'}`);
-  if (LOADED_ENV_FILES.length > 0) {
-    console.log(`[test-passkeys] Loaded env fallbacks from: ${LOADED_ENV_FILES.join(', ')}`);
+  store = new PostgresStore({
+    connectionString: DATABASE_URL,
+    schemaName: POSTGRES_SCHEMA,
+    ssl: POSTGRES_SSL,
+    sslRejectUnauthorized: POSTGRES_SSL_REJECT_UNAUTHORIZED,
+    maxPoolSize: POSTGRES_MAX_POOL_SIZE,
+    connectionTimeoutMs: POSTGRES_CONNECTION_TIMEOUT_MS,
+    idleTimeoutMs: POSTGRES_IDLE_TIMEOUT_MS,
+    statementTimeoutMs: POSTGRES_STATEMENT_TIMEOUT_MS,
+  });
+  await store.init();
+
+  challengeStore = new ChallengeStore({
+    redisUrl: REDIS_URL,
+    prefix: REDIS_KEY_PREFIX,
+  });
+  await challengeStore.init();
+
+  if (REDIS_REQUIRED && challengeStore.mode !== 'redis') {
+    throw new Error('Redis is required but unavailable. Configure REDIS_URL/ELASTICACHE_REDIS_URL.');
   }
+
+  const server = createServer();
+
+  server.listen(PORT, () => {
+    console.log(`[test-passkeys] Running at ${ORIGIN}`);
+    console.log(`[test-passkeys] RP_ID=${RP_ID}`);
+    console.log(`[test-passkeys] SAFE_CREATE_MODE=${safeCreateMode()}`);
+    console.log(`[test-passkeys] SAFE_OWNERSHIP_MODEL=1-of-1 (KMS wallet owner)`);
+    console.log(`[test-passkeys] BUILDER_SIGN_MODE=local`);
+    console.log(`[test-passkeys] BUILDER_CREDS_CONFIGURED=${isBuilderCredsConfigured()}`);
+    console.log(`[test-passkeys] POLY_RELAYER_URL=${POLY_RELAYER_URL}`);
+    console.log(`[test-passkeys] POLY_RPC_SOURCE=${POLY_RPC_SOURCE}`);
+    console.log(`[test-passkeys] POLY_RPC_URL=${maskRpcUrlForDisplay(POLY_RPC_URL)}`);
+    console.log(
+      `[test-passkeys] EXECUTION_SIGNER_KMS_REGION=${EXECUTION_SIGNER_KMS_REGION || '<unset>'}`
+    );
+    console.log(
+      `[test-passkeys] EXECUTION_SIGNER_KMS_KEY_ID=${maskKeyIdForDisplay(
+        EXECUTION_SIGNER_KMS_KEY_ID
+      ) || '<unset>'}`
+    );
+    console.log(`[test-passkeys] EXECUTION_SIGNER_KMS_CONFIGURED=${isKmsConfigured()}`);
+    console.log(`[test-passkeys] WEBAUTHN_ALLOWED_ORIGINS=${WEBAUTHN_ALLOWED_ORIGINS.join(', ')}`);
+    console.log(`[test-passkeys] UI_STATIC_SOURCE=${STATIC_DIR === DIST_DIR ? 'dist' : 'public'}`);
+    console.log(`[test-passkeys] POSTGRES_SCHEMA=${POSTGRES_SCHEMA}`);
+    console.log(`[test-passkeys] POSTGRES_URL=${redactConnectionString(DATABASE_URL)}`);
+    console.log(`[test-passkeys] CHALLENGE_STORE_MODE=${challengeStore.mode}`);
+    console.log(`[test-passkeys] REDIS_URL_CONFIGURED=${Boolean(REDIS_URL)}`);
+    console.log(`[test-passkeys] ALLOW_PRIVATE_KEY_EXPORT=${ALLOW_PRIVATE_KEY_EXPORT}`);
+    if (LOADED_ENV_FILES.length > 0) {
+      console.log(`[test-passkeys] Loaded env files: ${LOADED_ENV_FILES.join(', ')}`);
+    }
+  });
+
+  const shutdown = async () => {
+    console.log('[test-passkeys] shutting down...');
+    server.close();
+    await challengeStore.close();
+    await store.close();
+    process.exit(0);
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+start().catch((error) => {
+  console.error('[test-passkeys] fatal startup error:', error?.message || error);
+  process.exit(1);
 });
